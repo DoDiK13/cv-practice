@@ -1,6 +1,7 @@
 import numpy as np
 from abc import ABC, abstractmethod
 import cv2
+from PIL import Image
 
 class ImageFilter(ABC):
     @abstractmethod
@@ -194,64 +195,46 @@ class Matte(ImageFilter):
 
 
 class Noize(ImageFilter):
-    def __init__(self, noise_amount: float = 0.004, num_scratches: int = 12, scratch_intensity: float = 0.7):
+    def __init__(self, noise_amount: float = 0.004, scratch_intensity: float = 0.7,
+                 paper_intensity=0.3, texture_path: str = "D:\\IT_Lab\\cv-practice\\ShteinerAV\\1_ImageProcessing\\img\\paper_texture.png"):
         self.noise_amount = max(0.0, min(0.1, float(noise_amount)))
-        self.num_scratches = max(0, int(num_scratches))
         self.scratch_intensity = max(0.0, min(1.0, float(scratch_intensity)))
+        self.paper_intensity = max(0.0, min(1.0, float(paper_intensity)))
 
-    def _draw_line(self, mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, thickness: int = 1):
-        h, w = mask.shape[:2]
-        num_points = int(np.hypot(x1 - x0, y1 - y0)) + 1
+        self.paper_texture = None
+        if texture_path:
+            self.paper_texture = self._load_paper_texture(texture_path)
 
-        if num_points <= 1:
-            return
+    def _load_paper_texture(self, path: str) -> np.ndarray:
+        img = Image.open(path).convert('L')
+        return np.array(img, dtype=np.float32) / 255.0
 
-        t = np.linspace(0, 1, num_points)
-        x_pts = x0 + t * (x1 - x0) + np.random.normal(0, 0.3, num_points)
-        y_pts = y0 + t * (y1 - y0) + np.random.normal(0, 0.3, num_points)
+    def _generate_procedural_paper(self, h: int, w: int) -> np.ndarray:
+        paper_noise = np.random.rand(h, w).astype(np.float32)
 
-        line_alpha = np.random.uniform(0.4, 1.0, size=num_points)
+        kernel = np.array([
+            [1, 4, 6, 4, 1],
+            [4, 16, 24, 16, 4],
+            [6, 24, 36, 24, 6],
+            [4, 16, 24, 16, 4],
+            [1, 4, 6, 4, 1]
+        ], dtype=np.float32) / 256.0
 
-        radius = max(0.8, thickness / 1.5)
+        padded_p = np.pad(paper_noise, 2, mode='edge')
+        windows_p = np.lib.stride_tricks.sliding_window_view(padded_p, (5, 5))
+        paper_noise = np.sum(windows_p * kernel, axis=(-2, -1))
 
-        for i in range(num_points):
-            cx, cy = x_pts[i], y_pts[i]
+        paper_noise = (paper_noise - paper_noise.min()) / (paper_noise.max() - paper_noise.min() + 1e-5)
+        return (paper_noise - 0.5) * 2.0
 
-            r_int = int(np.ceil(radius)) + 1
-            x_min, x_max = max(0, int(cx - r_int)), min(w, int(cx + r_int + 1))
-            y_min, y_max = max(0, int(cy - r_int)), min(h, int(cy + r_int + 1))
+    def _apply_paper_effect(self, result: np.ndarray, paper_map: np.ndarray) -> np.ndarray:
+        effect = paper_map[..., None] * 120.0 * self.paper_intensity
 
-            if x_min >= x_max or y_min >= y_max:
-                continue
-
-            grid_y, grid_x = np.ogrid[y_min:y_max, x_min:x_max]
-            dist = np.sqrt((grid_x - cx) ** 2 + (grid_y - cy) ** 2)
-
-            falloff = np.clip(1.0 - (dist / (radius + 0.5)), 0.0, 1.0)
-
-            mask[y_min:y_max, x_min:x_max] = np.maximum(
-                mask[y_min:y_max, x_min:x_max],
-                falloff * line_alpha[i]
-            )
-
-    def _generate_scratches_mask(self, h: int, w: int) -> np.ndarray:
-        mask = np.zeros((h, w), dtype=np.float32)
-
-        for _ in range(self.num_scratches):
-            if np.random.rand() < 0.8:
-                x0 = np.random.randint(0, w)
-                y0 = np.random.randint(0, int(h * 0.3))
-                x1 = x0 + np.random.randint(-15, 15)
-                y1 = y0 + np.random.randint(int(h * 0.4), h)
-            else:
-                x0, y0 = np.random.randint(0, w), np.random.randint(0, h)
-                x1 = x0 + np.random.randint(-40, 40)
-                y1 = y0 + np.random.randint(-40, 40)
-
-            thickness = 1 if np.random.rand() > 0.2 else 2
-            self._draw_line(mask, x0, y0, x1, y1, thickness=thickness)
-
-        return mask
+        if len(result.shape) == 3 and result.shape[2] == 4:
+            result[..., :3] += effect
+        else:
+            result += effect
+        return result
 
     def apply_filter(self, image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
@@ -260,15 +243,11 @@ class Noize(ImageFilter):
         white_mask = np.zeros((h, w), dtype=np.float32)
         black_mask = np.zeros((h, w), dtype=np.float32)
 
+
         if self.noise_amount > 0:
             rand_matrix = np.random.rand(h, w)
             white_mask[rand_matrix < (self.noise_amount * 0.6)] = 1.0
             black_mask[(rand_matrix >= (self.noise_amount * 0.6)) & (rand_matrix < self.noise_amount)] = 1.0
-
-        if self.num_scratches > 0 and self.scratch_intensity > 0:
-            scratches = self._generate_scratches_mask(h, w)
-            # np.maximum нужен, чтобы царапины не пересвечивали пыль, если они пересеклись
-            white_mask = np.maximum(white_mask, scratches)
 
         def blur(mask_to_blur):
             if mask_to_blur.max() == 0:
@@ -290,6 +269,25 @@ class Noize(ImageFilter):
 
         result[..., :3] = result[..., :3] * (1.0 - w_alpha) + 255.0 * w_alpha
         result[..., :3] = result[..., :3] * (1.0 - b_alpha) + 0.0 * b_alpha
+
+        if self.paper_intensity > 0:
+            paper_map = np.zeros((h, w), dtype=np.float32)
+            maps_count = 0
+
+            paper_map += self._generate_procedural_paper(h, w)
+            maps_count += 1
+
+            if self.paper_texture is not None:
+                tex_img = Image.fromarray((self.paper_texture * 255).astype(np.uint8))
+                tex_img = tex_img.resize((w, h), Image.Resampling.BILINEAR)
+
+                image_map = (np.array(tex_img, dtype=np.float32) / 255.0 - 0.5) * 2.0
+                paper_map += image_map
+                maps_count += 1
+
+            paper_map /= maps_count
+
+            result = self._apply_paper_effect(result, paper_map)
 
         return np.clip(result, 0, 255).astype(np.uint8)
 
@@ -373,39 +371,64 @@ class Neon(ImageFilter):
 
         return res
 
-    def apply_filter(self, image):
-        img_float = image.astype(np.float32)
+    def apply_filter(self, image: np.ndarray) -> np.ndarray:
+        h, w = image.shape[:2]
+        result = image.astype(np.float32)
 
-        edges_channels = []
-        for c in range(3):
-            smooth_c = self.apply_gaussian_blur(img_float[:, :, c], radius=1)
-            edges_channels.append(self.sobel_filter(smooth_c))
+        white_mask = np.zeros((h, w), dtype=np.float32)
+        black_mask = np.zeros((h, w), dtype=np.float32)
 
-        edges = np.maximum.reduce(edges_channels)
+        # 1. ГЕНЕРАЦИЯ ПЫЛИ
+        if self.noise_amount > 0:
+            rand_matrix = np.random.rand(h, w)
+            white_mask[rand_matrix < (self.noise_amount * 0.6)] = 1.0
+            black_mask[(rand_matrix >= (self.noise_amount * 0.6)) & (rand_matrix < self.noise_amount)] = 1.0
 
-        edge_threshold = 30 + 70*self.edges
+        def blur(mask_to_blur):
+            if mask_to_blur.max() == 0:
+                return mask_to_blur
+            kernel = np.array([
+                [0, 1, 0],
+                [1, 2, 1],
+                [0, 1, 0]
+            ], dtype=np.float32) / 6.0
+            padded = np.pad(mask_to_blur, ((1, 1), (1, 1)), mode='edge')
+            windows = np.lib.stride_tricks.sliding_window_view(padded, (3, 3))
+            return np.sum(windows * kernel, axis=(-2, -1))
 
-        edges = np.where(edges < edge_threshold, 0.0, edges)
+        white_mask = blur(white_mask)
+        black_mask = blur(black_mask)
 
-        if edges.max() > 0:
-            edges = np.clip((edges - edge_threshold) * 2.5, 0, 255)
+        # 2. НАЛОЖЕНИЕ ПЫЛИ
+        w_alpha = np.clip(white_mask * self.scratch_intensity, 0.0, 1.0)[..., None]
+        b_alpha = np.clip(black_mask, 0.0, 1.0)[..., None]
 
-        white_line = self.dilate(edges, self.thickness)
+        result[..., :3] = result[..., :3] * (1.0 - w_alpha) + 255.0 * w_alpha
+        result[..., :3] = result[..., :3] * (1.0 - b_alpha) + 0.0 * b_alpha
 
-        glow_mask = self.apply_gaussian_blur(white_line, radius=self.glow_radius)
-        if glow_mask.max() > 0:
-            glow_mask = np.clip(glow_mask * 2.5, 0, 255)
+        # 3. НАЛОЖЕНИЕ ТЕКСТУРЫ БУМАГИ (Процедурный шум + Картинка)
+        if self.paper_intensity > 0:
+            paper_map = np.zeros((h, w), dtype=np.float32)
+            maps_count = 0
 
-        dark_bg = img_float * (1.0 - self.intention)
+            # 3.1. Всегда добавляем процедурный шум (складки)
+            paper_map += self._generate_procedural_paper(h, w)
+            maps_count += 1
 
-        neon_layer = np.zeros_like(image, dtype=np.float32)
-        neon_layer[:, :, 0] = glow_mask * 0.85
-        neon_layer[:, :, 1] = glow_mask * 0.15
-        neon_layer[:, :, 2] = glow_mask * 1.00
+            # 3.2. Если есть картинка с текстурой, тоже её добавляем
+            if self.paper_texture is not None:
+                tex_img = Image.fromarray((self.paper_texture * 255).astype(np.uint8))
+                tex_img = tex_img.resize((w, h), Image.Resampling.BILINEAR)
 
-        white_layer = np.repeat(white_line[:, :, np.newaxis], 3, axis=2)
+                # Текстура от -1.0 до 1.0
+                image_map = (np.array(tex_img, dtype=np.float32) / 255.0 - 0.5) * 2.0
+                paper_map += image_map
+                maps_count += 1
 
-        result = dark_bg + neon_layer
-        result = np.maximum(result, white_layer)
+            # 3.3. Усредняем (чтобы значения остались в диапазоне -1.0 ... 1.0)
+            paper_map /= maps_count
+
+            # 3.4. Применяем итоговую карту
+            result = self._apply_paper_effect(result, paper_map)
 
         return np.clip(result, 0, 255).astype(np.uint8)
